@@ -1,12 +1,16 @@
 package com.github.usb2tcp;
 
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.IntentFilter;
 import android.hardware.usb.UsbAccessory;
 import android.hardware.usb.UsbManager;
 import android.os.Bundle;
 import android.os.ParcelFileDescriptor;
 import android.util.Log;
 import android.widget.Toast;
+import android.content.Intent;
 
 import androidx.appcompat.app.AppCompatActivity;
 import androidx.lifecycle.ViewModelProvider;
@@ -27,8 +31,11 @@ public class MainActivity extends AppCompatActivity {
     private static final String TAG = "AOA_Bridge";
     private static final char[] HEX = "0123456789ABCDEF".toCharArray();
 
-    public static final String DEFAULT_SERVER_IP = "10.30.1.245";
-    public static final int DEFAULT_SERVER_PORT = 54321;
+    public static String SERVER_IP = "127.0.0.1";
+    public static int SERVER_PORT = 54321;
+
+    private static final String ACTION_USB_PERMISSION = "com.logan.aoa.USB_PERMISSION";
+    private PendingIntent mPermissionIntent;
 
     private UsbManager mUsbManager;
     private ParcelFileDescriptor mFileDescriptor;
@@ -37,14 +44,49 @@ public class MainActivity extends AppCompatActivity {
     private Socket mSocket;
     private LogViewModel mLogViewModel;
     private BridgeViewModel mBridgeViewModel;
+    private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+        public void onReceive(Context context, Intent intent) {
+            String action = intent.getAction();
+            if (ACTION_USB_PERMISSION.equals(action)) {
+                synchronized (this) {
+                    UsbAccessory accessory;
+                    if (android.os.Build.VERSION.SDK_INT >= 33) {
+                        accessory = intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY, UsbAccessory.class);
+                    } else {
+                        accessory = (UsbAccessory) intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
+                    }
+                    // UsbAccessory accessory =
+                    // intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
+                    if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                        if (accessory != null) {
+                            new Thread(() -> openAndStart(accessory, SERVER_IP, SERVER_PORT)).start();
+                        }
+                    } else {
+                        Log.d(TAG, "用户拒绝了 USB 权限");
+                    }
+                }
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.activity_main);
         mUsbManager = (UsbManager) getSystemService(Context.USB_SERVICE);
+        Intent intent = new Intent(ACTION_USB_PERMISSION);
+        intent.setPackage(getPackageName());
+        mPermissionIntent = PendingIntent.getBroadcast(this, 0, intent,
+                PendingIntent.FLAG_MUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
         mLogViewModel = new ViewModelProvider(this).get(LogViewModel.class);
         mBridgeViewModel = new ViewModelProvider(this).get(BridgeViewModel.class);
+
+        IntentFilter filter = new IntentFilter(ACTION_USB_PERMISSION);
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(usbReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(usbReceiver, filter);
+        }
 
         ViewPager2 pager = findViewById(R.id.pager);
         pager.setAdapter(new MainPagerAdapter(this));
@@ -52,15 +94,37 @@ public class MainActivity extends AppCompatActivity {
 
     public void startBridge(String serverIp, int serverPort) {
         try {
-            // 1. 获取已插入的遥控器
+            // 获取已插入的遥控器
             UsbAccessory[] accessories = mUsbManager.getAccessoryList();
             if (accessories == null || accessories.length == 0) {
                 runOnUiThread(() -> Toast.makeText(this, "未发现遥控器", Toast.LENGTH_SHORT).show());
                 return;
             }
 
-            mFileDescriptor = mUsbManager.openAccessory(accessories[0]);
-            if (mFileDescriptor == null) return;
+            SERVER_IP = serverIp;
+            SERVER_PORT = serverPort;
+
+            UsbAccessory accessory = accessories[0];
+
+            if (!mUsbManager.hasPermission(accessory)) {
+                // 没权限，发起系统弹窗请求
+                synchronized (mPermissionIntent) {
+                    mUsbManager.requestPermission(accessory, mPermissionIntent);
+                }
+            } else {
+                new Thread(() -> openAndStart(accessory, serverIp, serverPort)).start();
+            }
+        } catch (Exception e) {
+            Log.e(TAG, "错误: " + e.getMessage());
+            runOnUiThread(() -> Toast.makeText(this, "启动失败: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+        }
+    }
+
+    private void openAndStart(UsbAccessory accessory, String serverIp, int serverPort) {
+        try {
+            mFileDescriptor = mUsbManager.openAccessory(accessory);
+            if (mFileDescriptor == null)
+                return;
 
             mUsbIn = new FileInputStream(mFileDescriptor.getFileDescriptor());
             mUsbOut = new FileOutputStream(mFileDescriptor.getFileDescriptor());
@@ -80,8 +144,6 @@ public class MainActivity extends AppCompatActivity {
             // 3. 开启两个方向的转发线程
             new Thread(() -> bridgeStream(mUsbIn, socketOut, "TX")).start();
             new Thread(() -> bridgeStream(socketIn, mUsbOut, "RX")).start();
-//            new Thread(() -> bridgeStream(socketIn, null, "RX")).start();
-
         } catch (Exception e) {
             Log.e(TAG, "错误: " + e.getMessage());
             runOnUiThread(() -> Toast.makeText(this, "启动失败: " + e.getMessage(), Toast.LENGTH_SHORT).show());
@@ -104,8 +166,8 @@ public class MainActivity extends AppCompatActivity {
         int len;
         try {
             while ((len = in.read(buffer)) != -1) {
-//                out.write(buffer, 0, len);
-//                out.flush();
+                out.write(buffer, 0, len);
+                out.flush();
                 appendLog(direction, buffer, len);
             }
         } catch (IOException e) {
@@ -123,14 +185,16 @@ public class MainActivity extends AppCompatActivity {
         StringBuilder sb = new StringBuilder(len * 3);
         for (int i = 0; i < len; i++) {
             int v = data[i] & 0xFF;
-            if (i > 0) sb.append(' ');
+            if (i > 0)
+                sb.append(' ');
             sb.append(HEX[v >>> 4]).append(HEX[v & 0x0F]);
         }
         return sb.toString();
     }
 
     private static void closeQuietly(AutoCloseable closeable) {
-        if (closeable == null) return;
+        if (closeable == null)
+            return;
         try {
             closeable.close();
         } catch (Exception ignored) {

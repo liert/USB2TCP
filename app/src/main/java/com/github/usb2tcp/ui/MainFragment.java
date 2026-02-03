@@ -31,8 +31,8 @@ public class MainFragment extends Fragment {
         EditText ipEdit = view.findViewById(R.id.eIP);
         EditText portEdit = view.findViewById(R.id.ePort);
         Button startButton = view.findViewById(R.id.bStart);
-        ipEdit.setText(MainActivity.DEFAULT_SERVER_IP);
-        portEdit.setText(String.valueOf(MainActivity.DEFAULT_SERVER_PORT));
+        ipEdit.setText(MainActivity.SERVER_IP);
+        portEdit.setText(String.valueOf(MainActivity.SERVER_PORT));
 
         BridgeViewModel bridgeViewModel = new ViewModelProvider(requireActivity()).get(BridgeViewModel.class);
         bridgeViewModel.isRunning().observe(getViewLifecycleOwner(), running -> {
