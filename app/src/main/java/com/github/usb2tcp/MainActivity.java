@@ -55,8 +55,6 @@ public class MainActivity extends AppCompatActivity {
                     } else {
                         accessory = (UsbAccessory) intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
                     }
-                    // UsbAccessory accessory =
-                    // intent.getParcelableExtra(UsbManager.EXTRA_ACCESSORY);
                     if (intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
                         if (accessory != null) {
                             new Thread(() -> openAndStart(accessory, SERVER_IP, SERVER_PORT)).start();
@@ -120,8 +118,12 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    private void openAndStart(UsbAccessory accessory, String serverIp, int serverPort) {
+    private synchronized void openAndStart(UsbAccessory accessory, String serverIp, int serverPort) {
         try {
+            if (mBridgeViewModel.isRunning().getValue() != null && mBridgeViewModel.isRunning().getValue()) {
+                stopBridge();
+            }
+
             mFileDescriptor = mUsbManager.openAccessory(accessory);
             if (mFileDescriptor == null)
                 return;
@@ -131,6 +133,8 @@ public class MainActivity extends AppCompatActivity {
 
             // 2. 连接电脑 Socket
             Socket socket = new Socket(serverIp, serverPort);
+            socket.setTcpNoDelay(true);
+            socket.setKeepAlive(true);
             mSocket = socket;
             InputStream socketIn = socket.getInputStream();
             OutputStream socketOut = socket.getOutputStream();
@@ -150,15 +154,19 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
-    public void stopBridge() {
+    public synchronized void stopBridge() {
+        // 1. 先关 Socket，触发 bridgeStream 里的 IOException 从而退出循环
+        closeQuietly(mSocket);
+        // 2. 再关 USB 流
         closeQuietly(mUsbIn);
         closeQuietly(mUsbOut);
+        // 3. 最后释放句柄
         closeQuietly(mFileDescriptor);
-        closeQuietly(mSocket);
-        runOnUiThread(() -> {
-            mBridgeViewModel.setRunning(false);
-            Toast.makeText(this, "已停止", Toast.LENGTH_SHORT).show();
-        });
+
+        mSocket = null;
+        mFileDescriptor = null;
+
+        runOnUiThread(() -> mBridgeViewModel.setRunning(false));
     }
 
     private void bridgeStream(InputStream in, OutputStream out, String direction) {
@@ -177,6 +185,8 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private void appendLog(String direction, byte[] data, int len) {
+        if (len > 500)
+            return;
         String hex = bytesToHex(data, len);
         mLogViewModel.append(direction, hex);
     }
